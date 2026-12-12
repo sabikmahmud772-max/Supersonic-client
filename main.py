@@ -3247,6 +3247,13 @@ class App(ctk.CTk):
                     self.log(f"Game exited with code {proc.returncode}")
                     self.ui(self.toast, "Game crashed - open Agent (AI) and press Scan & Fix", AMBER)
             except Exception as e:
+                try:                                     # full traceback -> ~/.supersonic/launch_error.log
+                    import traceback
+                    lp = Path.home() / ".supersonic" / "launch_error.log"
+                    lp.parent.mkdir(parents=True, exist_ok=True)
+                    lp.write_text(traceback.format_exc(), "utf-8")
+                except Exception:                        # noqa: BLE001
+                    pass
                 self.ui(dash.set_status, f"Error: {e}", RED)
                 self.log(f"Launch failed: {e}")
             finally:
