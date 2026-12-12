@@ -2667,6 +2667,44 @@ class Launcher:
             return ml.get_installed_version(mc, lver)
         raise RuntimeError(f"Unknown loader: {loader}")
 
+    @staticmethod
+    def _resolve_java(java):
+        """Linux/macOS: make sure the java we are about to start exists and is executable.
+        Fixes '[Errno 2] No such file or directory: java' (runtime missing / not on PATH / no +x)."""
+        if platform.system() == "Windows":
+            return java
+        p = Path(str(java))
+        found = str(p) if p.is_absolute() and p.is_file() else shutil.which(str(java))
+        if not found:                                         # Mojang runtime the launcher downloaded itself
+            runtimes = sorted((MC_ROOT / "runtime").glob("*/*/*/bin/java"))
+            found = str(runtimes[-1]) if runtimes else None
+        if not found:
+            raise RuntimeError(
+                "Java was not found. Install it, then press PLAY again. "
+                "Arch/CachyOS: sudo pacman -S jre21-openjdk jre17-openjdk jre8-openjdk")
+        try:                                                  # files written by plain downloads lose the +x bit
+            home = Path(found).resolve().parent.parent
+            for f in list((home / "bin").glob("*")) + [home / "lib" / "jspawnhelper", home / "lib" / "jexec"]:
+                if f.is_file() and not os.access(f, os.X_OK):
+                    os.chmod(f, f.stat().st_mode | 0o111)
+        except OSError:
+            pass
+        return found
+
+    @staticmethod
+    def _child_env(env):
+        """AppImage/PyInstaller point LD_LIBRARY_PATH at the bundle; Java must not inherit that."""
+        env = dict(env if env is not None else os.environ)
+        if platform.system() != "Windows" and getattr(sys, "frozen", False):
+            orig = env.get("LD_LIBRARY_PATH_ORIG")
+            if orig is not None:
+                env["LD_LIBRARY_PATH"] = orig
+            else:
+                env.pop("LD_LIBRARY_PATH", None)
+            for k in ("PYTHONHOME", "PYTHONPATH", "TCL_LIBRARY", "TK_LIBRARY"):
+                env.pop(k, None)
+        return env
+
     def launch(self, inst, status, progress, server=None):
         inst.dir.mkdir(parents=True, exist_ok=True)
         picked = self.align_loader(inst)                       # mods need a newer loader? switch BEFORE starting
@@ -2692,6 +2730,7 @@ class Launcher:
             if port:
                 options["port"] = port
         cmd = mll.command.get_minecraft_command(version_id, str(MC_ROOT), options)
+        cmd[0] = self._resolve_java(cmd[0])
         plan = self.translation.plan(cmd[0], status)          # None = plain OpenGL
         env = None
         if plan:
@@ -2706,8 +2745,13 @@ class Launcher:
             self.translation.tlog(f"shader cache skipped: {exc}")
         status("Starting game...")
         log = open(inst.dir / "launcher_output.log", "wb")
-        proc = subprocess.Popen(cmd, cwd=str(inst.dir), stdout=log, stderr=subprocess.STDOUT,
-                                creationflags=NO_WINDOW, env=env)
+        log.write(("[Supersonic] java: " + str(cmd[0]) + "\n").encode("utf-8", "replace"))
+        log.flush()
+        try:
+            proc = subprocess.Popen(cmd, cwd=str(inst.dir), stdout=log, stderr=subprocess.STDOUT,
+                                    creationflags=NO_WINDOW, env=self._child_env(env))
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Could not start the game: {exc} (java: {cmd[0]}, folder: {inst.dir})") from exc
         proc.shader_session = shader_session
         proc.translation = plan["mode"] if plan else None     # read by the UI (crash fallback, log line)
         proc.translation_note = self.translation.last_note
