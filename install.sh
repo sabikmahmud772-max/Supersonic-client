@@ -1,40 +1,66 @@
-# Maintainer: greeko2030-afk
-pkgname=supersonic-client-bin
-pkgver=latest
-pkgrel=1
-pkgdesc="Hyper optimized Minecraft Launcher"
-arch=('x86_64')
-url="https://github.com/greeko2030-afk/Supersonic-client"
-license=('custom')
-options=('!strip')
-noextract=('supersonic-client.AppImage')
-source=("supersonic-client.AppImage::https://github.com/greeko2030-afk/Supersonic-client/releases/download/latest/supersonic-client-linux.AppImage"
-        "supersonic-client.png::https://raw.githubusercontent.com/greeko2030-afk/Supersonic-client/main/1000084689.png")
-sha256sums=('SKIP' 'SKIP')
+cat > install.sh <<'EOF'
+#!/usr/bin/env bash
+# Supersonic Client installer (CachyOS / Arch Linux)
+set -euo pipefail
 
-package() {
-  # Install the AppImage
-  install -Dm755 "$srcdir/supersonic-client.AppImage" \
-    "$pkgdir/opt/supersonic-client/supersonic-client.AppImage"
+REPO="sabikmahmud772-max/Supersonic-client"
+APP="supersonic-client"
+APPIMAGE_URL="https://github.com/${REPO}/releases/download/latest/${APP}-linux.AppImage"
+ICON_URL="https://raw.githubusercontent.com/${REPO}/main/1000084689.png"
 
-  # Lets you run `supersonic-client` from the terminal
-  install -d "$pkgdir/usr/bin"
-  ln -s /opt/supersonic-client/supersonic-client.AppImage \
-    "$pkgdir/usr/bin/supersonic-client"
+BIN_DIR="$HOME/.local/bin"
+APP_DIR="$HOME/.local/share/applications"
+ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"
+TARGET="$BIN_DIR/$APP.AppImage"
 
-  # Icon
-  install -Dm644 "$srcdir/supersonic-client.png" \
-    "$pkgdir/usr/share/pixmaps/supersonic-client.png"
+uninstall() {
+  rm -f "$TARGET" "$APP_DIR/$APP.desktop" "$ICON_DIR/$APP.png"
+  command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" || true
+  echo "✔ $APP has been uninstalled."
+  exit 0
+}
 
-  # App menu shortcut
-  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/supersonic-client.desktop" <<EOF
+[[ "${1:-}" == "--uninstall" ]] && uninstall
+
+# Install curl via pacman if it's missing
+if ! command -v curl >/dev/null 2>&1; then
+  echo "curl not found, installing it (sudo required)..."
+  sudo pacman -S --needed --noconfirm curl
+fi
+
+mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
+
+# Remove any old copy so you always get the newest build
+rm -f "$TARGET"
+
+echo "→ Downloading AppImage..."
+if ! curl -fL --progress-bar -H "Cache-Control: no-cache" "$APPIMAGE_URL" -o "$TARGET"; then
+  echo "✘ Download failed. Check that the GitHub Actions workflow ran successfully:"
+  echo "  https://github.com/${REPO}/actions"
+  rm -f "$TARGET"
+  exit 1
+fi
+chmod +x "$TARGET"
+
+echo "→ Downloading icon..."
+curl -fsSL "$ICON_URL" -o "$ICON_DIR/$APP.png" || echo "  (icon not found, skipping)"
+
+cat > "$APP_DIR/$APP.desktop" <<DESK
 [Desktop Entry]
 Name=Supersonic Client
 Comment=Hyper optimized Minecraft Launcher
-Exec=supersonic-client
-Icon=supersonic-client
+Exec=$TARGET
+Icon=$ICON_DIR/$APP.png
 Terminal=false
 Type=Application
 Categories=Game;
+DESK
+
+command -v update-desktop-database >/dev/null && update-desktop-database "$APP_DIR" || true
+
+echo "✔ Done! Look for 'Supersonic Client' in your app menu."
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *) echo "ℹ $BIN_DIR is not in your PATH; use the full path to run it from a terminal." ;;
+esac
 EOF
-}
