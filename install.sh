@@ -1,11 +1,10 @@
-cat > install.sh <<'EOF'
 #!/usr/bin/env bash
 # Supersonic Client installer (CachyOS / Arch Linux)
 set -euo pipefail
 
 REPO="sabikmahmud772-max/Supersonic-client"
 APP="supersonic-client"
-APPIMAGE_URL="https://github.com/${REPO}/releases/download/latest/${APP}-linux.AppImage"
+APPIMAGE_URL="https://github.com/${REPO}/releases/download/linux-latest/${APP}-linux.AppImage"
 ICON_URL="https://raw.githubusercontent.com/${REPO}/main/1000084689.png"
 
 BIN_DIR="$HOME/.local/bin"
@@ -63,4 +62,3 @@ case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "ℹ $BIN_DIR is not in your PATH; use the full path to run it from a terminal." ;;
 esac
-EOF
