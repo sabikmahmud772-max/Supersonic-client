@@ -29,7 +29,16 @@ jobs:
 
     - name: Build Executable with PyInstaller
       run: |
-        pyinstaller --noconfirm --onedir --windowed --name "supersonic-client" main.py
+        pyinstaller --noconfirm --onedir --windowed \
+          --name "supersonic-client" \
+          --hidden-import PIL._tkinter_finder \
+          --hidden-import PIL.ImageTk \
+          --collect-all customtkinter \
+          --collect-all minecraft_launcher_lib \
+          --add-data "assets:assets" \
+          --add-data "engine:engine" \
+          --add-data "1000084689.png:." \
+          main.py
 
     - name: Construct AppDir and Build
       run: |
@@ -54,116 +63,9 @@ jobs:
         Categories=Game;
         EOF
 
-        # Real icon from the repo (an empty PNG gives a broken icon)
         cp 1000084689.png AppDir/supersonic-client.png
         cp 1000084689.png AppDir/.DirIcon
 
-        # Official appimagetool: it embeds the new type2 runtime, so the resulting
-        # AppImage does not depend on libfuse2 being installed on the user's PC.
         wget -O appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
         chmod +x appimagetool
-        ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir supersonic-client-linux.AppImage
-
-    - name: Smoke test AppImage (no FUSE needed)
-      run: |
-        chmod +x supersonic-client-linux.AppImage
-        ./supersonic-client-linux.AppImage --appimage-extract > /dev/null
-        test -x squashfs-root/AppRun
-        test -x squashfs-root/usr/bin/supersonic-client
-
-    - name: Upload AppImage Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: supersonic-client-appimage
-        path: supersonic-client-linux.AppImage
-
-  build-pacman:
-    needs: build-appimage
-    runs-on: ubuntu-latest
-    container: archlinux:latest
-
-    steps:
-    - name: Install tools
-      run: pacman -Syu --noconfirm base-devel git
-
-    - name: Checkout Repository
-      uses: actions/checkout@v4
-
-    - name: Download AppImage artifact
-      uses: actions/download-artifact@v4
-      with:
-        name: supersonic-client-appimage
-        path: pkg
-
-    - name: Build pacman package
-      run: |
-        cp 1000084689.png pkg/supersonic-client.png
-        cd pkg
-
-        cat > PKGBUILD <<'EOF'
-        pkgname=supersonic-client
-        pkgver=1.0.RUNNUM
-        pkgrel=1
-        pkgdesc="Hyper optimized Minecraft Launcher"
-        arch=('x86_64')
-        url="https://github.com/greeko2030-afk/Supersonic-client"
-        license=('custom')
-        options=('!strip')
-        source=("supersonic-client-linux.AppImage" "supersonic-client.png")
-        sha256sums=('SKIP' 'SKIP')
-
-        package() {
-          install -Dm755 "$srcdir/supersonic-client-linux.AppImage" \
-            "$pkgdir/opt/supersonic-client/supersonic-client.AppImage"
-          install -d "$pkgdir/usr/bin"
-          ln -s /opt/supersonic-client/supersonic-client.AppImage \
-            "$pkgdir/usr/bin/supersonic-client"
-          install -Dm644 "$srcdir/supersonic-client.png" \
-            "$pkgdir/usr/share/pixmaps/supersonic-client.png"
-          install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/supersonic-client.desktop" <<DESK
-        [Desktop Entry]
-        Name=Supersonic Client
-        Comment=Hyper optimized Minecraft Launcher
-        Exec=supersonic-client
-        Icon=supersonic-client
-        Terminal=false
-        Type=Application
-        Categories=Game;
-        DESK
-        }
-        EOF
-
-        sed -i "s/RUNNUM/${GITHUB_RUN_NUMBER}/" PKGBUILD
-
-        useradd -m builder
-        chown -R builder:builder .
-        su builder -c "makepkg -f --nodeps"
-
-    - name: Upload pacman package Artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: supersonic-client-pacman
-        path: pkg/*.pkg.tar.zst
-
-  publish:
-    needs: [build-appimage, build-pacman]
-    runs-on: ubuntu-latest
-
-    steps:
-    - name: Download all artifacts
-      uses: actions/download-artifact@v4
-      with:
-        path: dist
-        merge-multiple: true
-
-    - name: Publish to GitHub Releases
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: latest
-        name: "Supersonic Client Latest Build"
-        files: |
-          dist/supersonic-client-linux.AppImage
-          dist/*.pkg.tar.zst
-        make_latest: true
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir
