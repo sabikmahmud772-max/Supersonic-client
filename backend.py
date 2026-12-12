@@ -2641,29 +2641,69 @@ class Launcher:
         inst.loader_version = pick
         return pick
 
+    def _installer_java(self, mc, cb=None):
+        """Java for the loader installers (Fabric/Quilt/Forge run `java -jar installer.jar`).
+        Linux/macOS usually have no `java` on PATH -> '[Errno 2] No such file or directory: java'.
+        Uses the Mojang runtime the launcher already downloads; None = library default (Windows keeps working as before)."""
+        if platform.system() == "Windows":
+            return None
+
+        def find():
+            cands = []
+            try:
+                comp = json.loads((MC_ROOT / "versions" / mc / f"{mc}.json").read_text("utf-8")).get("javaVersion", {}).get("component")
+                if comp:
+                    cands += sorted((MC_ROOT / "runtime" / comp).glob("*/*/bin/java"))
+            except Exception:                                  # noqa: BLE001
+                pass
+            cands += sorted((MC_ROOT / "runtime").glob("*/*/*/bin/java"))
+            for c in cands:
+                if c.is_file():
+                    try:
+                        if not os.access(c, os.X_OK):
+                            os.chmod(c, c.stat().st_mode | 0o111)
+                    except OSError:
+                        pass
+                    return str(c)
+            return shutil.which("java")
+
+        java = find()
+        if not java:                                           # runtime not on disk yet: let the library fetch it first
+            try:
+                mll.install.install_minecraft_version(mc, str(MC_ROOT), callback=cb)
+            except Exception:                                  # noqa: BLE001
+                pass
+            java = find()
+        if not java:
+            raise RuntimeError("Java was not found. Install it, then press PLAY again. "
+                               "Arch/CachyOS: sudo pacman -S jre21-openjdk jre17-openjdk jre8-openjdk")
+        return java
+
     def install_loader(self, inst, cb):
         root, mc, loader = str(MC_ROOT), inst.mc, inst.loader
         # always an EXACT version: the chosen one, otherwise the newest stable (the library's own default can be old)
         lver = inst.loader_version or (latest_loader_version(loader, mc) if loader in ("fabric", "quilt", "neoforge") else "") or None
         if loader == "vanilla":
             return mc
+        jv = self._installer_java(mc, cb)
+        jkw = {"java": jv} if jv else {}                       # only pass it when we found one
         if loader == "fabric":
-            mll.fabric.install_fabric(mc, root, loader_version=lver, callback=cb)
+            mll.fabric.install_fabric(mc, root, loader_version=lver, callback=cb, **jkw)
             return self._pick("fabric-loader", mc, lver)
         if loader == "quilt":
-            mll.quilt.install_quilt(mc, root, loader_version=lver, callback=cb)
+            mll.quilt.install_quilt(mc, root, loader_version=lver, callback=cb, **jkw)
             return self._pick("quilt-loader", mc, lver)
         if loader == "forge":
             fv = f"{mc}-{lver}" if lver else mll.forge.find_forge_version(mc)
             if not fv:
                 raise RuntimeError(f"No Forge build found for {mc}")
-            mll.forge.install_forge_version(fv, root, callback=cb)
+            mll.forge.install_forge_version(fv, root, callback=cb, **jkw)
             return mll.forge.forge_to_installed_version(fv)
         if loader == "neoforge":
             if not hasattr(mll, "mod_loader"):
                 raise RuntimeError("NeoForge needs: pip install -U minecraft-launcher-lib")
             ml = mll.mod_loader.get_mod_loader("neoforge")
-            ml.install(mc, root, loader_version=lver, callback=cb)
+            ml.install(mc, root, loader_version=lver, callback=cb, **jkw)
             return ml.get_installed_version(mc, lver)
         raise RuntimeError(f"Unknown loader: {loader}")
 
