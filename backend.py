@@ -6,6 +6,7 @@ import platform
 import re
 import shutil
 import stat
+from struct import error as struct_error
 import subprocess
 import sys
 import threading
@@ -62,6 +63,7 @@ DEFAULTS = {
     "language": "English", "theme": "Dark (Default)", "start_with_windows": False,
     "minimize_to_tray": True, "confirm_exit": True, "preload_assets": True, "smart_memory": True,
     "optimize_launcher": True, "java_version": "Auto (Recommended)", "auto_java": True, "native_libs": True,
+    "renderer": "OpenGL", "vulkan_mod_repo": "sabikmahmud772-max/supersonic-vulkan-mod",
     "keep_launcher_open": True, "check_updates": True, "download_updates": True,
     "beta_updates": False, "analytics": False, "crash_reports": True, "download_limit": "Unlimited",
     "max_connections": 16, "verify_downloads": True, "delete_temp": "Always", "cloud_sync": True,
@@ -996,6 +998,300 @@ class D3D12Mod:
         inst.mods_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(jar, inst.mods_dir / jar.name)
         return "installed"
+
+
+# ----------------------------------------------------------------------------
+# Vulkan profile: a separate game folder, so the main mods/ folder is never touched
+# ----------------------------------------------------------------------------
+VULKAN_CACHE = CACHE_DIR / "vulkan"                      # translated shaders (SPIR-V) + downloaded Vulkan jars
+VULKAN_SHARED = ("saves", "resourcepacks", "shaderpacks", "screenshots", "config", "options.txt", "servers.dat")
+# mods that replace Minecraft's OpenGL renderer: they cannot run next to a Vulkan renderer
+VULKAN_BLOCK = ("sodium", "iris", "embeddium", "rubidium", "oculus", "optifine", "canvas", "indium",
+                "reeses-sodium-options", "immediatelyfast", "supersonic-d3d12")
+
+
+# GL functions VulkanMod itself emulates (Mixins on LWJGL's GL11/GL14/GL15/GL30 + GlStateManager, VulkanMod dev branch).
+# Any other direct LWJGL GL call from a mod reaches a window that has no OpenGL context under VulkanMod.
+VULKANMOD_GL = {
+    "GL11": {"glBindTexture", "glBlendFunc", "glClear", "glClearColor", "glClearDepth", "glCopyTexSubImage2D",
+             "glDeleteTextures", "glDepthFunc", "glDepthMask", "glDisable", "glEnable", "glFinish", "glGenTextures",
+             "glGetError", "glGetInteger", "glGetTexImage", "glGetTexLevelParameteri", "glGetTexParameteri", "glHint",
+             "glIsEnabled", "glLineWidth", "glPixelStorei", "glPolygonOffset", "glScissor", "glTexImage2D",
+             "glTexParameterf", "glTexParameteri", "glTexSubImage2D", "glViewport"},
+    "GL14": {"glBlendFuncSeparate"},
+    "GL15": {"glBindBuffer", "glBufferData", "glDeleteBuffers", "glGenBuffers", "glMapBuffer", "glUnmapBuffer"},
+    "GL30": {"glBindFramebuffer", "glBindRenderbuffer", "glBlitFramebuffer", "glCheckFramebufferStatus",
+             "glDeleteFramebuffers", "glDeleteRenderbuffers", "glFramebufferRenderbuffer", "glFramebufferTexture2D",
+             "glGenFramebuffers", "glGenRenderbuffers", "glGenerateMipmap", "glRenderbufferStorage"},
+}
+_GL_OWNER = re.compile(r"^org/lwjgl/opengl/(GL\d+C?|ARB\w+|EXT\w+|NV\w+|KHR\w+|AMD\w+|INTEL\w+)$")
+
+
+def class_gl_calls(data):
+    """Direct LWJGL OpenGL calls of one .class file -> {"GL20.glUseProgram", ...}. Reads the constant pool only."""
+    import struct
+    if data[:4] != b"\xca\xfe\xba\xbe":
+        return set()
+    count = struct.unpack(">H", data[8:10])[0]
+    pos, i = 10, 1
+    utf, cls, nat, refs = {}, {}, {}, []
+    while i < count:
+        tag = data[pos]
+        if tag == 1:
+            ln = struct.unpack(">H", data[pos + 1:pos + 3])[0]
+            utf[i] = data[pos + 3:pos + 3 + ln].decode("utf-8", "replace")
+            pos += 3 + ln
+        elif tag in (3, 4):
+            pos += 5
+        elif tag in (5, 6):
+            pos += 9
+            i += 1
+        elif tag == 7:
+            cls[i] = struct.unpack(">H", data[pos + 1:pos + 3])[0]
+            pos += 3
+        elif tag in (8, 16, 19, 20):
+            pos += 3
+        elif tag in (9, 10, 11):
+            if tag != 9:
+                refs.append(struct.unpack(">HH", data[pos + 1:pos + 5]))
+            pos += 5
+        elif tag == 12:
+            nat[i] = struct.unpack(">HH", data[pos + 1:pos + 5])
+            pos += 5
+        elif tag == 15:
+            pos += 4
+        elif tag in (17, 18):
+            pos += 5
+        else:
+            return set()
+        i += 1
+    out = set()
+    for c, n in refs:
+        owner = utf.get(cls.get(c), "")
+        m = _GL_OWNER.match(owner)
+        name = utf.get(nat.get(n, (0, 0))[0], "")
+        if m and name.startswith("gl"):
+            out.add(f"{m.group(1).rstrip('C') if m.group(1).startswith('GL') else m.group(1)}.{name}")
+    return out
+
+
+def jar_gl_calls(path, _depth=0):
+    """All direct OpenGL calls in a mod jar (also jar-in-jar)."""
+    import io
+    found = set()
+    try:
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                n = info.filename
+                if n.endswith(".class") and info.file_size < 4_000_000:
+                    data = z.read(n)
+                    if b"org/lwjgl/opengl/" in data:
+                        found |= class_gl_calls(data)
+                elif n.endswith(".jar") and _depth == 0 and info.file_size < 80_000_000:
+                    found |= jar_gl_calls(io.BytesIO(z.read(n)), 1)
+    except (OSError, zipfile.BadZipFile, struct_error):
+        pass
+    return found
+
+
+def vulkan_unsupported_calls(calls):
+    """Calls VulkanMod does not emulate (these only work with OpenGL or Zink)."""
+    return sorted(c for c in calls if c.split(".", 1)[1] not in VULKANMOD_GL.get(c.split(".", 1)[0], ()))
+
+
+class VulkanProfile:
+    """Renderer = Vulkan: builds <instance>/vulkan/ (own mods/, shared worlds & settings) and returns it.
+
+    - OpenGL profile: unchanged, uses <instance>/mods exactly as before
+    - Vulkan profile: VulkanMod (renderer, from Modrinth) + the Supersonic Vulkan mod (shader translation + cache)
+      + a copy/link of your own mods, minus OpenGL-renderer mods (they are only skipped, never deleted)
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def enabled(self):
+        r = str(self.cfg.get("renderer") or "OpenGL").lower()
+        return r.startswith("vulkan") and "zink" not in r
+
+    def supported(self, inst):
+        return inst.loader == "fabric" and inst.mc.startswith("1.21")
+
+    @staticmethod
+    def _link_dir(src, dst):
+        """dst -> src (symlink; on Windows a junction). Real data stays in the main folder."""
+        if dst.is_symlink() or dst.exists():
+            return
+        try:
+            os.symlink(src, dst, target_is_directory=src.is_dir())
+        except OSError:
+            if platform.system() == "Windows" and src.is_dir():
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+            elif src.is_file():
+                shutil.copy2(src, dst)
+
+    @staticmethod
+    def compat(jar):
+        """Direct OpenGL calls VulkanMod cannot emulate, for one mod jar. Result cached per jar content (own cache)."""
+        cdir = VULKAN_CACHE / "compat"
+        try:
+            key = file_sha1(jar)
+            f = cdir / f"{key}.json"
+            if f.is_file():
+                return json.loads(f.read_text("utf-8"))["unsupported"]
+        except OSError:
+            key, f = None, None
+        bad = vulkan_unsupported_calls(jar_gl_calls(jar))
+        if f is not None:
+            try:
+                cdir.mkdir(parents=True, exist_ok=True)
+                f.write_text(json.dumps({"jar": jar.name, "unsupported": bad}), "utf-8")
+            except OSError:
+                pass
+        return bad
+
+    def _modrinth_jar(self, slug, mc, status):
+        """Newest Fabric build of a Modrinth project for this Minecraft version -> cached jar path, or None."""
+        r = http_get(f"{MR_API}/project/{slug}/version",
+                     params={"loaders": '["fabric"]', "game_versions": json.dumps([mc])}, timeout=20)
+        r.raise_for_status()
+        for ver in r.json():
+            files = ver.get("files") or []
+            f = next((x for x in files if x.get("primary")), files[0] if files else None)
+            if f and f["filename"].endswith(".jar"):
+                dest = VULKAN_CACHE / "jars" / f"{slug}-{mc}" / f["filename"]
+                if not dest.is_file():
+                    status(f"Downloading {slug} for {mc}...")
+                    download(f["url"], dest, sha1=(f.get("hashes") or {}).get("sha1"))
+                return dest
+        return None
+
+    def _github_jar(self, mc, status):
+        """supersonic-vulkan-mod release 'mc-<version>' -> cached jar path, or None."""
+        repo = str(self.cfg.get("vulkan_mod_repo") or "").strip()
+        if not repo:
+            return None
+        r = http_get(f"https://api.github.com/repos/{repo}/releases/tags/mc-{mc}", timeout=20)
+        if r.status_code != 200:
+            return None
+        asset = next((a for a in r.json().get("assets", []) if a["name"].endswith(".jar")
+                      and not a["name"].endswith(("-sources.jar", "-dev.jar"))), None)
+        if not asset:
+            return None
+        dest = VULKAN_CACHE / "jars" / f"supersonic-vulkan-{mc}" / asset["name"]
+        if not dest.is_file():
+            status("Downloading the Supersonic Vulkan mod...")
+            download(asset["browser_download_url"], dest)
+        return dest
+
+    def prepare(self, inst, status):
+        """-> (game_dir, extra_jvm_args) or None (= start with OpenGL as usual)."""
+        if not (self.enabled() and self.supported(inst)):
+            return None
+        try:
+            vk = self._modrinth_jar("vulkanmod", inst.mc, status)
+        except Exception as exc:                          # noqa: BLE001 - offline / API down
+            status(f"Vulkan: cannot reach Modrinth ({exc}); starting with OpenGL")
+            return None
+        if not vk:
+            status(f"Vulkan renderer has no build for Minecraft {inst.mc}; starting with OpenGL")
+            return None
+        try:
+            ours = self._github_jar(inst.mc, status)      # optional: the game still runs on VulkanMod alone
+        except Exception:                                 # noqa: BLE001
+            ours = None
+
+        vdir = inst.dir / "vulkan"
+        mods = vdir / "mods"
+        mods.mkdir(parents=True, exist_ok=True)
+        for old in mods.iterdir():                        # rebuild: only files WE put here, never the main folder
+            if old.is_symlink() or old.is_file():
+                old.unlink()
+        skipped = 0
+        risky = {}
+        if inst.mods_dir.is_dir():
+            for jar in sorted(inst.mods_dir.glob("*.jar")):
+                if jar.name.lower().startswith(VULKAN_BLOCK):
+                    skipped += 1
+                    continue
+                try:
+                    bad = self.compat(jar)
+                    if bad:
+                        risky[jar.name] = bad
+                except Exception:                         # noqa: BLE001 - a scan problem never blocks a mod
+                    pass
+                try:
+                    os.symlink(jar, mods / jar.name)
+                except OSError:
+                    _link_or_copy(jar, mods / jar.name)
+        try:
+            (vdir / "compat_report.json").write_text(json.dumps(risky, indent=2), "utf-8")
+        except OSError:
+            pass
+        if risky:
+            names = ", ".join(sorted(n.rsplit(".", 1)[0] for n in risky)[:4])
+            status(f"Vulkan: {len(risky)} mod(s) call OpenGL directly ({names}...). If one misbehaves use Renderer = Vulkan (Zink)")
+        for jar in (vk, ours):
+            if jar:
+                _link_or_copy(jar, mods / jar.name)
+        for name in VULKAN_SHARED:                        # same worlds, packs and settings as the OpenGL profile
+            src = inst.dir / name
+            if name in ("options.txt", "servers.dat") and not src.exists():
+                continue
+            if name not in ("options.txt", "servers.dat"):
+                src.mkdir(parents=True, exist_ok=True)
+            self._link_dir(src, vdir / name)
+        if skipped:
+            status(f"Vulkan: {skipped} OpenGL-renderer mod(s) skipped (kept in your mods folder)")
+        cache = VULKAN_CACHE / "translated"
+        cache.mkdir(parents=True, exist_ok=True)
+        return vdir, [f"-Dsupersonic.renderer=vulkan", f"-Dsupersonic.cache={cache}"]
+
+
+class ZinkProfile:
+    """Renderer = Vulkan (Zink), Linux: Mesa's Zink translates OpenGL -> Vulkan for the WHOLE game.
+
+    Every mod and every shader pack keeps working untouched (it still talks OpenGL; Zink turns it into Vulkan),
+    so the normal mods folder is used as it is. Only the translated-shader cache is separate:
+    ~/.supersonic/cache/vulkan/mesa. Needs Mesa (with Zink) + a Vulkan driver, e.g. Arch/CachyOS:
+    sudo pacman -S mesa vulkan-radeon   (or vulkan-intel / nvidia-utils)
+    """
+    DRI = ("/usr/lib/dri/zink_dri.so", "/usr/lib64/dri/zink_dri.so",
+           "/usr/lib/x86_64-linux-gnu/dri/zink_dri.so", "/usr/lib/aarch64-linux-gnu/dri/zink_dri.so")
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def enabled(self):
+        return "zink" in str(self.cfg.get("renderer") or "").lower()
+
+    @classmethod
+    def installed(cls):
+        return (any(os.path.exists(p) for p in cls.DRI)
+                or any(Path(d).glob("libgallium*.so") for d in ("/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu")
+                       if Path(d).is_dir()))
+
+    def env(self, status):
+        """-> environment variables for the game process, or None (= OpenGL as usual)."""
+        if not self.enabled():
+            return None
+        if platform.system() != "Linux":
+            status("Vulkan (Zink) works on Linux only; starting with OpenGL")
+            return None
+        if not self.installed():
+            status("Zink not found. Install Mesa + a Vulkan driver (pacman -S mesa vulkan-radeon); starting with OpenGL")
+            return None
+        cache = VULKAN_CACHE / "mesa"
+        cache.mkdir(parents=True, exist_ok=True)
+        status("Renderer: Vulkan via Zink")
+        return {
+            "__GLX_VENDOR_LIBRARY_NAME": "mesa",           # use Mesa's GL even when a vendor driver is installed
+            "MESA_LOADER_DRIVER_OVERRIDE": "zink",
+            "GALLIUM_DRIVER": "zink",
+            "MESA_SHADER_CACHE_DIR": str(cache),          # translated shaders live here, not in ~/.cache
+            "MESA_SHADER_CACHE_MAX_SIZE": "4G",
+        }
 
 
 # ----------------------------------------------------------------------------
@@ -2758,11 +3054,16 @@ class Launcher:
         except Exception as exc:                               # noqa: BLE001 - never block the game for this
             self.translation.tlog(f"D3D12 mod: {exc}")
         version_id = self.prepare(inst, status, progress)      # instant when already installed
+        vulkan = None
+        try:                                                   # Renderer = Vulkan -> separate game folder (own mods/)
+            vulkan = VulkanProfile(self.cfg).prepare(inst, status)
+        except Exception as exc:                               # noqa: BLE001 - never block the game for this
+            self.translation.tlog(f"vulkan profile: {exc}")
         options = {
             "username": self.cfg.get("username"), "uuid": self.cfg.offline_uuid(), "token": "",
-            "jvmArguments": self.jvm_args(self.java_major(version_id)),
+            "jvmArguments": self.jvm_args(self.java_major(version_id)) + (vulkan[1] if vulkan else []),
             "launcherName": "Supersonic Client", "launcherVersion": "2.7.0",
-            "gameDirectory": str(inst.dir),
+            "gameDirectory": str(vulkan[0] if vulkan else inst.dir),
         }
         if server:
             host, _, port = server.partition(":")
@@ -2783,6 +3084,12 @@ class Launcher:
             env = dict(env or os.environ, **sc.env())
         except Exception as exc:                               # noqa: BLE001 - optional layer, never blocks the game
             self.translation.tlog(f"shader cache skipped: {exc}")
+        try:                                                   # Renderer = Vulkan (Zink): Mesa translates OpenGL -> Vulkan
+            zenv = ZinkProfile(self.cfg).env(status)
+            if zenv:
+                env = dict(env or os.environ, **zenv)
+        except Exception as exc:                               # noqa: BLE001 - never block the game for this
+            self.translation.tlog(f"zink: {exc}")
         status("Starting game...")
         log = open(inst.dir / "launcher_output.log", "wb")
         log.write(("[Supersonic] java: " + str(cmd[0]) + "\n").encode("utf-8", "replace"))
