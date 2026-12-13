@@ -1935,6 +1935,8 @@ class SettingsPage(Page):
                  lambda: B.open_path(B.MC_ROOT), {}),
                 ("Automatically Install Java", "Install recommended Java if missing.", "switch", "auto_java", None, {}),
                 ("Use Native Libraries", "Use native libraries for better performance.", "switch", "native_libs", None, {}),
+                ("Renderer", "OpenGL = normal. Vulkan (VulkanMod) = separate mod set. Vulkan (Zink) = Linux, all mods and shaders work.", "menu", "renderer",
+                 ["OpenGL", "Vulkan (VulkanMod)", "Vulkan (Zink)"], {}),
                 ("Launcher Visibility", "Keep launcher open while Minecraft is running.", "switch", "keep_launcher_open", None, {})]),
             ("LAUNCHER SETTINGS", [
                 ("Check for Updates", "Automatically check for launcher updates.", "switch", "check_updates", None, {}),
